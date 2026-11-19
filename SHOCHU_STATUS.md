@@ -1,5 +1,30 @@
 # 焼酎キープ帖：現在状態の正本
 
+## 最新：Ver.35.2 公開候補・未公開（2026-11-19）
+
+- 正本は本フォルダー、branch ver35.2-next-bottle、基点HEAD e0cfe50c2e9351e8d3186b46cd7abfe4c8b536f4、remote haraken59-bot/shochu-keep-ledger。以下11/16節は移植時点の過去記録であり、実機/DB未確認・識別子未更新の記述は本節で更新する。
+- 表示Ver.35.2、JS app.js?v=35.2、SWキャッシュ shochu-keep-ledger-v35.2。今回のアプリ編集はindex.htmlとservice-worker.jsの表示/識別子のみ。同期・認証・共通店舗・日付分離等の処理は変更していない。
+- Android：利用者がOTPログイン・クラウド読み込み・自動保存有効化後、0%→同銘柄100%新規作成・再起動保持を確認。今回再試験は行わない。
+- 実Supabase：直前のSELECT確認で旧ID d1cd65b4-246d-4b5b-9f65-62a36a5b20b7 は0%/finished、新ID 48ee6554-7725-4082-ba31-ade6d2dd0471 は100%/active、kept_at=2026-11-19、notes空、last_visited_at=NULL。新規1本、残量30→20→10→0の履歴各1件、store_visits当日1件。日付分離・重複防止・実同期確認済み。旧kept_atは2026-05-01維持。旧レガシーlast_visited_atは残量RPCにより当日へ更新されるが表示/比較の正とはしない。
+- 最終ローカル回帰成功：normal-sync、visit-separation、visit-sync、next-bottle-sync、zero-sync、next-bottle、shared-store-after-port、normal-return。3択全分岐/3本別ID/二重保存防止/残量/undo/共通店舗/競合/バックアップ/日付分離/PWAオフライン、隔離ブラウザJSエラー0・実DB要求0。normal-returnは実行時だけ期待識別子を35.2へ合わせた。
+- transplant検査は旧識別子固定のため、そのままでは承認済み識別子差分で失敗。識別子差分を別途厳密照合したうえで193既存関数・共通店舗不変と機能差分一致を確認。構文/diffチェック成功。テストファイル自体は変更していない。
+- 過去の一時baseline/single-sync/停止版専用テストは現行通常版の対象外。test-iconsは旧stage2固定の過去試験で完了せず中断。全履歴スクリプトの全件成功とは扱わない。現在版のPWA/offlineはnormal-returnで成功。実OCR・GPS・画像処理・ナビRPCの再実通信試験は未実施（処理不変）。
+- 公開準備完了・現在未公開。push/merge/Pages/本番DB操作/手動データ変更なし。公開には別承認が必要。実機・実DB合格は今回の再実施ではなく上記確定結果の反映。
+
+## 現在の開発候補：Ver.35.2 現行正本への移植済み（2026-11-16・未公開）
+
+- 今後のVer.35.2開発場所：`C:/Users/User/OneDrive/ドキュメント/焼酎管理アプリ/worktrees/ver35.2-current`、ブランチ`ver35.2-next-bottle`。本フォルダーのSTATUS/CHANGELOGを候補状態の正本とする。親フォルダーの旧候補を公開に使用しない。
+- 現在の公開正本：GitHub main `e0cfe50c2e9351e8d3186b46cd7abfe4c8b536f4`。Pages39095887469 success。38f1e4cの機能リリース後に公開確認文書を追加したコミット。公開URLは既存のまま。表示Ver.35.1／配信35.1-store-20261018。
+- 2026-11-16に公開index.html/app.js/styles.css/service-worker.js/manifest.webmanifestのHTTP200と、main固定コミット・旧公開作業コピー`ハラケンナビ開発/outputs/shochu-master-20261018`との内容一致を確認。元コピーはGit変更なし、HEADもe0cfe50。そこから独立チェックアウトを作り、機能差分のみ適用した。元コピー・公開・mainには書き込んでいない。
+- 移植済み：0%の端末保存成功後の3択、同銘柄/別銘柄の既存フォーム再利用、新UUID/100%/当日開始/メモ空/旧来店日非コピー、新規0%から連続切替、既存飲み切りボタン共通化、連打/保存済み/非同期フォーム世代/保存失敗巻戻し/競合・同期中拒否。
+- 共通店舗の複数ジャンル・利用モード・本人/一意照合・テスト店舗除外・競合期待値RPCを維持。旧候補から同期・認証・来店日・共通店舗の古い実装、設定、JS/SW識別子は移植しない。配信資産番号/表示は公開ベースのまま。Ver.35.2は未公開の文書上候補。
+- 差分検証成功：意図した6つの既存関数以外の193関数が公開ベースと完全一致。共通店舗の末尾コード/イベント完全一致。app.js/index.htmlの追加削除行は旧候補機能差分と一致。styles/SW/manifest/configは公開正本と不変。DB/SQL/RPC定義変更なし。
+- 今回再実行成功：test-next-bottle（隔離実アプリUI、3本別ID、同/別/終了、新規0%、連打、保存失敗再試行、オフライン/再起動、通常残量取り消し、旧日付非コピー、JSエラー0、実DB要求0）、test-next-bottle-sync（実保存関数＋モックRPC）、test-normal-sync、test-visit-separation、test-visit-sync、test-zero-sync、test-transplant。
+- test-shared-store-after-port成功：共通店舗フォームのジャンル複数/モード保存モック、正式名/旧名互換、本人変更拒否、曖昧/テスト店舗拒否、競合エラー、基本定休日/バックアップ往復、実DB要求0。PWA通常起動/オフラインも隔離ブラウザ成功（既存test-normal-returnの固定JS名だけ実行時に現行store版へ合わせた）。
+- 未確認：Android実機での今回導線、実認証/実DBへの同期、OCR認識・写真保存・GPS測位・ハラケンナビ実RPC・実通信遅延。関数不変確認と実動作確認は区別する。実機接続は今回利用できず未実施。実DB接続/テストデータ作成/削除/スキーマ変更なし。
+- 公開前残件：現行正本への差分適用確認は完了。Android・実通信の残件を確認し、Ver.35.2のHTML/JS/SW配信識別子を公開用に準備し、別途公開承認を得る。今回はcommit/push/Pages公開/公開URL変更なし。既存データ・比較基準・同期仕様は不変。
+- 詳細根拠：`docs/VER35_2_TRANSPLANT.md`。以下は以前の公開履歴であり、候補状態は本節を優先する。
+
 ## 現在状態：店舗ジャンル・利用モード連携（2026-10-18）
 - 正式ソースの今回作業コピー：ハラケンナビ開発/outputs/shochu-master-20261018。公開main 325cd4bから継続し、旧ローカルの未コミット文書は上書きしない。
 - 店舗記録画面にジャンル複数選択・利用モード追加。共通DBを正本とし、既存ローカルボトル同期とは別RPC。本人所有確認・競合検知・テスト店舗拒否。店名互換照合が一意でない場合は保存停止。

@@ -1,0 +1,19 @@
+// Synthetic browser RPC responses only. No production authentication or writes.
+const fs=require('fs'),http=require('http'),path=require('path'),a=require('assert/strict'),{chromium}=require('playwright');
+const server=http.createServer((req,res)=>{try{let p=new URL(req.url,'http://localhost').pathname;if(p==='/')p='/index.html';res.setHeader('Content-Type',p.endsWith('.js')?'text/javascript':p.endsWith('.css')?'text/css':'text/html');res.end(fs.readFileSync(path.join(process.cwd(),p)));}catch{res.writeHead(404);res.end();}});
+(async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port,b=await chromium.launch({channel:'msedge',headless:true});try{const c=await b.newContext({serviceWorkers:'block'}),p=await c.newPage(),errors=[],db=[];p.on('pageerror',e=>errors.push(e.message));await c.route('**/*',r=>{if(new URL(r.request().url()).origin===origin)return r.continue();if(r.request().url().includes('supabase.co'))db.push(r.request().url());return r.fulfill({contentType:'text/javascript',body:''});});await p.goto(origin);
+const result=await p.evaluate(async()=>{
+ const calls=[];let mode='normal';authSession={user:{id:'synthetic'}};
+ const row={id:'s',name:'やきとり ひだか',genres:['焼き鳥'],usage_mode:'eat',is_test:false};
+ supabaseClient={rpc:async(name,args)=>{calls.push({name,args});if(name==='get_navi_store_catalog')return {data:mode==='ambiguous'?[row,{...row,id:'s2'}]:mode==='test'?[{...row,is_test:true}]:[row]};return mode==='conflict'?{error:Error('conflict')}:{data:null};}};
+ await loadStoreNavigation('やきとり日高');const f=document.getElementById('store-navigation-form'),message=document.getElementById('store-navigation-status');const initial={id:navigationStore?.id,checked:f.querySelector('[value="焼き鳥"]').checked,usage:f.elements.usage.value};
+ f.querySelector('[value="居酒屋"]').checked=true;f.elements.usage.value='both';f.dispatchEvent(new Event('submit',{cancelable:true}));await new Promise(r=>setTimeout(r,0));const saved={...navigationStore};
+ const count=calls.length;authSession={user:{id:'another'}};f.dispatchEvent(new Event('submit',{cancelable:true}));await new Promise(r=>setTimeout(r,0));const otherBlocked=calls.length===count;authSession={user:{id:'synthetic'}};
+ mode='ambiguous';await loadStoreNavigation('やきとり日高');const ambiguous=f.querySelector('button').disabled;
+ mode='test';await loadStoreNavigation('やきとり日高');const testBlocked=f.querySelector('button').disabled;
+ mode='normal';await loadStoreNavigation('やきとり日高');mode='conflict';f.dispatchEvent(new Event('submit',{cancelable:true}));await new Promise(r=>setTimeout(r,0));const conflict=message.textContent.includes('保存を確認できません');
+ authSession=null;supabaseClient=null;
+ storeSettings={'店':{closedWeekdays:[1,3]}};const days=closedWeekdaysForStore('店');const backup=parseBackupData(createBackupData());
+ return {initial,saved,otherBlocked,ambiguous,testBlocked,conflict,calls,days,backupHasSettings:!!backup.storeSettings};
+});a.deepEqual(result.initial,{id:'s',checked:true,usage:'eat'});a.deepEqual(result.saved.genres,['焼き鳥','居酒屋']);a.equal(result.saved.usage_mode,'both');for(const k of ['otherBlocked','ambiguous','testBlocked','conflict','backupHasSettings'])a.equal(result[k],true,k);a.deepEqual(result.days,[1,3]);const saved=result.calls.find(x=>x.name==='set_store_navigation_settings');a.equal(saved.args.p_store_id,'s');a.deepEqual(saved.args.p_expected_genres,['焼き鳥']);a.equal(saved.args.p_expected_usage_mode,'eat');a.deepEqual(errors,[]);a.deepEqual(db,[]);console.log('PASS shared-store port: official/legacy name, multiple genres/mode, expected-value conflict payload, owner mismatch, ambiguous/test refusal, closed days/backup, JS errors0, actual DB requests0');
+}finally{await b.close();server.close();}})().catch(e=>{console.error(e);server.close();process.exitCode=1;});

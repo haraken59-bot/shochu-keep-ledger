@@ -8,7 +8,7 @@ const c=vm.createContext({console:{error(){}},Date,Intl,JSON,Map,Set});
 assert(src.includes('const AUTOMATIC_CLOUD_SYNC_ENABLED = true;'));
 c.AUTOMATIC_CLOUD_SYNC_ENABLED = true;
 const stage1=cp.execFileSync('git',['show','db4528c:app.js'],{encoding:'utf8'});
-assert.equal(src.replace(/\/\/ Stage 2:.*\r?\n/, '').replace('AUTOMATIC_CLOUD_SYNC_ENABLED = true','AUTOMATIC_CLOUD_SYNC_ENABLED = false').replace(/\r\n/g,'\n'),stage1.replace(/\/\/ Stage 1:.*\r?\n/,'').replace(/\r\n/g,'\n'),'only release flag and comment may change');
+for(const n of ['runCloudSync','scheduleCloudSync'])assert.equal(fn(src,n),fn(stage1,n),n+' unchanged by local next-bottle UI');
 for(const n of ['runCloudSync','scheduleCloudSync','sortCanonicalRows','cloudCoordinate','normalizeClosedWeekdays','createCloudRevision'])vm.runInContext(fn(src,n),c);
 let saves=0,restores=0,remember=0,scheduled;
 Object.assign(c,{cloudSyncPromise:null,cloudSyncQueued:false,cloudSyncTimer:null,cloudSyncPaused:false,cloudUpdateAvailable:false,

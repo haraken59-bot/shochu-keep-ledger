@@ -21,6 +21,7 @@ const c = vm.createContext({bottles:structuredClone(initial),storeVisits:[], cry
   localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},
   cancelPendingVisitDelete:()=>{},saveBottles:()=>{},saveStoreVisits:()=>savedVisits++,render:()=>{},
   queueRemainingChange:(b,n)=>queued={id:b.id,n}, dateToInput:()=> '2026-10-10',
+  saveBottleLocally:save=>{save();return true;},
   cloudCoordinate:()=>null,normalizeRemainingHistory:()=>[],normalizeClosedWeekdays:()=>[],
 });
 for (const name of ['latestStoreVisitDate','syncStoreLastVisited','recordStoreVisit','saveBottleRemaining','loadStoreVisits','migrateKeepDatesToStoreVisits','cloudBottlePayload','cloudBottleMetadataChanged','parseBackupData','formatDate']) vm.runInContext(fn(name),c);

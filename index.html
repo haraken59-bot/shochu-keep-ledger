@@ -85,7 +85,7 @@
           <p>右下のボタンから、最初の一本を登録しましょう。</p>
         </div>
       </section>
-<p class="app-version" aria-label="アプリのバージョン">Ver.35.1</p>
+<p class="app-version" aria-label="アプリのバージョン">Ver.35.2</p>
     </main>
 
     <button id="add-button" class="fab" type="button" aria-label="追加メニューを開く">＋</button>
@@ -182,6 +182,16 @@
           <span>バックアップ・復元</span>
           <small>入力データをファイルに保存し、あとから戻せます</small>
         </button>
+      </section>
+    </dialog>
+
+    <dialog id="next-bottle-dialog" class="sheet" aria-labelledby="next-bottle-title">
+      <section class="sheet-content">
+        <h2 id="next-bottle-title">次のキープはどうしますか？</h2>
+        <p id="next-bottle-description"></p>
+        <button type="button" class="add-menu-button" data-next-bottle="same">同じ銘柄で次のキープ</button>
+        <button type="button" class="add-menu-button" data-next-bottle="different">別の銘柄で次のキープ</button>
+        <button type="button" class="add-menu-button" data-next-bottle="end">終了のみ</button>
       </section>
     </dialog>
 
@@ -599,6 +609,6 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="vendor/tesseract/tesseract.min.js?v=7.0.0"></script>
     <script src="supabase-config.js?v=22"></script>
-    <script src="app.js?v=35.1-store-20261018"></script>
+    <script src="app.js?v=35.2"></script>
   </body>
 </html>

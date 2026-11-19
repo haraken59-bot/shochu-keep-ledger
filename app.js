@@ -225,6 +225,9 @@ let labelManagerTransition = false;
 let formTransition = false;
 let ocrReturning = false;
 let bottleCommitInProgress = false;
+let currentFormSaved = false;
+let currentFormGeneration = 0;
+let nextBottleSource = null;
 let labelSaveInProgress = false;
 let remainingUndoInProgress = false;
 renumberKeeps();
@@ -2998,12 +3001,91 @@ function saveBottleRemaining(id, value) {
   const amount = Math.min(100, Math.max(0, Number(value)));
   const bottle = bottles.find((item) => item.id === id);
   if (!bottle || Number(bottle.remaining) === amount) return false;
-  queueRemainingChange(bottle, amount);
-  bottles = bottles.map((item) => item.id === id ? { ...item, remaining: amount } : item);
-  recordStoreVisit(bottle.store, dateToInput());
-  saveBottles();
+  if (!saveBottleLocally(() => {
+    queueRemainingChange(bottle, amount);
+    bottles = bottles.map((item) => item.id === id ? { ...item, remaining: amount } : item);
+    recordStoreVisit(bottle.store, dateToInput());
+    saveBottles();
+  })) return false;
   render();
+  if (amount === 0) offerNextBottle(bottle.id);
   return true;
+}
+
+function bottleSaveAllowed() {
+  if (cloudUpdateAvailable || cloudUpdateMode === "conflict" || cloudSyncPaused || cloudSyncPromise) {
+    window.alert("クラウドの確認・同期中または競合中です。解決してからもう一度操作してください。");
+    return false;
+  }
+  return true;
+}
+
+// Keep the existing local-first saves, but do not advance after a partial storage failure.
+function saveBottleLocally(save) {
+  if (!bottleSaveAllowed()) return false;
+  const keys = [STORAGE_KEY, STORE_VISITS_KEY, STORE_SETTINGS_KEY, REMAINING_HISTORY_KEY,
+    pendingCloudStorageKey(PENDING_REMAINING_KEY), pendingCloudStorageKey(PENDING_VISIT_DELETES_KEY)];
+  let previous;
+  const state = JSON.stringify({ bottles, storeVisits, storeSettings, remainingHistory });
+  cloudSyncPaused = true;
+  let restored = true;
+  try {
+    previous = keys.map((key) => [key, localStorage.getItem(key)]);
+    save();
+  } catch (error) {
+    ({ bottles, storeVisits, storeSettings, remainingHistory } = JSON.parse(state));
+    for (const [key, value] of previous || []) {
+      try {
+        if (localStorage.getItem(key) !== value) {
+          if (value === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, value);
+        }
+      } catch { restored = false; }
+    }
+    window.alert(restored
+      ? "端末への保存に失敗しました。空き容量などを確認して再操作してください。次ボトルは作成していません。"
+      : "保存状態を戻せませんでした。同期を停止しました。このまま操作せずご報告ください。");
+    return false;
+  } finally {
+    cloudSyncPaused = !restored;
+    if (!restored) {
+      window.clearTimeout(cloudSyncTimer);
+      cloudSyncTimer = null;
+    }
+  }
+  scheduleCloudSync();
+  return true;
+}
+
+function offerNextBottle(id) {
+  const bottle = bottles.find((item) => item.id === id);
+  if (!bottle || Number(bottle.remaining) !== 0) return;
+  nextBottleSource = { id, store: bottle.store, name: bottle.name };
+  for (const dialog of [els.detailDialog, els.quickVisitDialog]) {
+    if (dialog.open) dialog.close();
+  }
+  document.querySelector("#next-bottle-description").textContent = `${bottle.store}・${bottle.name}を0%で端末に保存しました。次のキープを登録しますか？`;
+  const dialog = document.querySelector("#next-bottle-dialog");
+  if (!dialog.open) dialog.showModal();
+}
+
+function chooseNextBottle(choice) {
+  const source = nextBottleSource;
+  if (!source) return;
+  if (choice !== "end" && !bottleSaveAllowed()) return;
+  nextBottleSource = null; // Consume the choice before opening another form.
+  document.querySelector("#next-bottle-dialog").close();
+  if (choice === "end") return;
+  const old = bottles.find((item) => item.id === source.id);
+  if (!old || Number(old.remaining) !== 0) return;
+  prepareCurrentForm(source.store);
+  if (choice === "same") {
+    els.nameSelect.value = source.name;
+    setInputMode(els.nameSelect, els.newName);
+    updatePreviousKeepInfo();
+  }
+  els.formDialog.showModal();
+  requestAnimationFrame(() => els.nameSelect.focus());
 }
 
 function updateDetailRemaining(value, persist = true) {
@@ -3026,16 +3108,9 @@ function finishAndOpenNextBottleForm() {
   if (!bottle) return;
   if (!window.confirm(`「${bottle.name}」を飲み切りにして、次のボトル入力へ進みますか？`)) return;
 
-  const today = dateToInput();
-  queueRemainingChange(bottle, 0);
-  bottles = bottles.map((item) => item.id === bottle.id ? { ...item, remaining: 0 } : item);
-  recordStoreVisit(bottle.store, today);
-  saveBottles();
-  render();
-  els.detailDialog.close();
-  prepareCurrentForm(bottle.store);
-  els.formDialog.showModal();
-  requestAnimationFrame(() => els.nameSelect.focus());
+  if (Number(bottle.remaining) === 0) {
+    if (bottleSaveAllowed()) offerNextBottle(bottle.id);
+  } else saveBottleRemaining(bottle.id, 0);
 }
 
 function renderOptions(select, values, placeholder, newLabel, formatLabel = (value) => value) {
@@ -3740,6 +3815,8 @@ async function registerHistoryStoreLocation() {
 }
 
 function prepareCurrentForm(preselectedStore = "") {
+  currentFormSaved = false;
+  currentFormGeneration += 1;
   els.form.reset();
   clearPendingLabelFile();
   els.bottleSaveStatus.textContent = "";
@@ -3788,6 +3865,7 @@ function currentBottleDraft() {
 
 async function commitBottleDraftOnce(draft, { useNewPhoto = false } = {}) {
   if (!draft.store || !draft.name) return;
+  const generation = currentFormGeneration;
   const photoFile = pendingLabelFile;
   let preparedLabel = "";
   els.bottleSaveStatus.classList.remove("is-error");
@@ -3803,15 +3881,19 @@ async function commitBottleDraftOnce(draft, { useNewPhoto = false } = {}) {
     }
   }
 
-  if (Array.isArray(draft.newStoreClosedWeekdays)) {
-    storeSettings[draft.store] = { closedWeekdays: draft.newStoreClosedWeekdays };
-    saveStoreSettings();
-  }
   const { newStoreClosedWeekdays: ignoredClosedDays, visitedAt, ...bottle } = draft;
-  bottles.push(bottle);
-  renumberKeeps();
-  recordStoreVisit(bottle.store, visitedAt);
-  saveBottles();
+  if (generation !== currentFormGeneration || currentFormSaved || bottles.some((item) => item.id === bottle.id)) return;
+  if (!saveBottleLocally(() => {
+    if (Array.isArray(draft.newStoreClosedWeekdays)) {
+      storeSettings[draft.store] = { closedWeekdays: draft.newStoreClosedWeekdays };
+      saveStoreSettings();
+    }
+    bottles.push(bottle);
+    renumberKeeps();
+    recordStoreVisit(bottle.store, visitedAt);
+    saveBottles();
+  })) return;
+  currentFormSaved = true;
 
   if (preparedLabel) {
     try {
@@ -3830,7 +3912,7 @@ async function commitBottleDraftOnce(draft, { useNewPhoto = false } = {}) {
         retryFile,
         `ボトルは保存済みです。写真だけ保存できませんでした：${error.message || "もう一度お試しください。"}`,
       );
-      return;
+      return bottle;
     }
   }
 
@@ -3841,22 +3923,26 @@ async function commitBottleDraftOnce(draft, { useNewPhoto = false } = {}) {
     formTransition = true;
     els.formDialog.close();
   }
+  return bottle;
 }
 
 async function commitBottleDraft(draft, options = {}) {
-  if (bottleCommitInProgress) return;
+  if (bottleCommitInProgress || currentFormSaved || !bottleSaveAllowed()) return;
   bottleCommitInProgress = true;
   const submitButton = els.form.querySelector('button[type="submit"]');
   if (submitButton) submitButton.disabled = true;
+  let saved;
   try {
-    await commitBottleDraftOnce(draft, options);
+    saved = await commitBottleDraftOnce(draft, options);
   } finally {
     bottleCommitInProgress = false;
     if (submitButton) submitButton.disabled = false;
   }
+  if (saved && Number(saved.remaining) === 0) offerNextBottle(saved.id);
 }
 
 function submitCurrentBottle() {
+  if (bottleCommitInProgress || currentFormSaved || !els.formDialog.open) return;
   const draft = currentBottleDraft();
   if (!draft.store || !draft.name) return;
   if (!pendingLabelFile) {
@@ -4210,6 +4296,10 @@ els.range.addEventListener("input", (event) => updateDetailRemaining(event.targe
 els.decrease.addEventListener("click", () => updateDetailRemaining(Number(els.range.value) - 10));
 els.increase.addEventListener("click", () => updateDetailRemaining(Number(els.range.value) + 10));
 els.finishRenew.addEventListener("click", finishAndOpenNextBottleForm);
+document.querySelectorAll("[data-next-bottle]").forEach((button) => {
+  button.addEventListener("click", () => chooseNextBottle(button.dataset.nextBottle));
+});
+document.querySelector("#next-bottle-dialog").addEventListener("cancel", () => { nextBottleSource = null; });
 els.delete.addEventListener("click", () => {
   const bottle = bottles.find((item) => item.id === selectedId);
   if (!bottle || !window.confirm(`「${bottle.name}」を削除しますか？`)) return;
@@ -4227,6 +4317,7 @@ els.formDialog.addEventListener("close", () => {
     formTransition = false;
     return;
   }
+  currentFormGeneration += 1;
   clearPendingLabelFile();
   els.bottleSaveStatus.textContent = "";
 });
