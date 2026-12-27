@@ -1,5 +1,14 @@
 # 焼酎キープ帖：現在状態の正本
 
+## 最新：Ver.35.2 公開済み（2026-11-19）
+
+- 公開コミット/main：9e42dcafe72981154a005ffe1442ebb0afe04073。既存Pages main/直下へ公開、Pages builds/latestが同SHAでbuilt・errorなしを確認。
+- 公開URL：https://haraken59-bot.github.io/shochu-keep-ledger/?v=35.2 。表示Ver.35.2／app.js?v=35.2／SWキャッシュshochu-keep-ledger-v35.2を新規隔離Edgeで確認、正常起動・JS例外0。
+- 公開index.html/app.js/service-worker.js/styles.css/manifest.webmanifestはHTTP200、候補ファイルと改行正規化後一致。未ログインの確認環境ではSupabase通信を遮断。今回DB操作・実機/実DB再試験なし。
+- 公開結果の本追記はローカル状態管理用。公開コミットの資料は公開準備時点の内容を含む。以下の未公開節は公開前記録として扱う。
+- 今回公開に関する既知の未解決障害なし。過去アイコン試験等の確認範囲は次節の記録どおり。
+- 記載訂正の記録（2026-12-08）: 本節およびCHANGELOGの正式公開節は公開後の記録である。Ver.35.2は2026-11-19 22:51 JSTにPRを経ない直接push（main e0cfe50→9e42dca、利用者本人名義）で公開された。調査した資料の範囲では、公開に先立つ明示的な承認記録を確認できなかった（承認経緯は未確認である）。確認できなかった承認記録は補完しない。実機・実Supabase確認は2026-11-19に利用者本人が実施済み（下節の確定結果のとおり）。
+
 ## 最新：Ver.35.2 公開候補・未公開（2026-11-19）
 
 - 正本は本フォルダー、branch ver35.2-next-bottle、基点HEAD e0cfe50c2e9351e8d3186b46cd7abfe4c8b536f4、remote haraken59-bot/shochu-keep-ledger。以下11/16節は移植時点の過去記録であり、実機/DB未確認・識別子未更新の記述は本節で更新する。
