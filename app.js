@@ -3863,7 +3863,17 @@ function currentBottleDraft() {
   };
 }
 
-async function commitBottleDraftOnce(draft, { useNewPhoto = false } = {}) {
+async function commitBottleDraftOnce(draft, { useNewPhoto = false, confirmedDuplicateSignature = "" } = {}) {
+  // HD-B1: re-check duplicate candidates immediately before saving.
+  // If they changed since confirmation, save nothing and ask again.
+  const candidatesNow = window.HdB1Core.duplicateCandidates(bottles, draft);
+  if (candidatesNow.length > 0
+    && window.HdB1Core.candidateSignature(candidatesNow, draft) !== confirmedDuplicateSignature) {
+    els.bottleSaveStatus.textContent = "同じ店舗・銘柄のキープ状態が変わりました。内容を確認して、もう一度保存してください。まだ登録していません。";
+    els.bottleSaveStatus.classList.add("is-error");
+    if (!els.formDialog.open) els.formDialog.showModal();
+    return;
+  }
   if (!draft.store || !draft.name) return;
   const generation = currentFormGeneration;
   const photoFile = pendingLabelFile;
@@ -3945,20 +3955,29 @@ function submitCurrentBottle() {
   if (bottleCommitInProgress || currentFormSaved || !els.formDialog.open) return;
   const draft = currentBottleDraft();
   if (!draft.store || !draft.name) return;
+  // HD-B1: duplicate check first, before photo/store/visit/queue side
+  // effects. Cancelling changes nothing; confirming allows multiple keeps.
+  const candidates = window.HdB1Core.duplicateCandidates(bottles, draft);
+  let confirmedDuplicateSignature = "";
+  if (candidates.length > 0) {
+    const list = candidates.map((b) => `・残量${Number(b.remaining)}%（開始 ${b.startedAt || "不明"}）`).join("\n");
+    if (!window.confirm(`同じ店舗に同じ銘柄のキープが残っています。\n${list}\n\n別のボトルとして登録しますか？`)) return;
+    confirmedDuplicateSignature = window.HdB1Core.candidateSignature(candidates, draft);
+  }
   if (!pendingLabelFile) {
-    commitBottleDraft(draft);
+    commitBottleDraft(draft, { confirmedDuplicateSignature });
     return;
   }
   if (!labelImages[draft.name]) {
-    commitBottleDraft(draft, { useNewPhoto: true });
+    commitBottleDraft(draft, { useNewPhoto: true, confirmedDuplicateSignature });
     return;
   }
   openLabelComparison({
     brand: draft.name,
     file: pendingLabelFile,
     source: "form",
-    onCurrent: () => commitBottleDraft(draft),
-    onNew: () => commitBottleDraft(draft, { useNewPhoto: true }),
+    onCurrent: () => commitBottleDraft(draft, { confirmedDuplicateSignature }),
+    onNew: () => commitBottleDraft(draft, { useNewPhoto: true, confirmedDuplicateSignature }),
     onCancel: () => {
       if (!els.formDialog.open) els.formDialog.showModal();
     },
