@@ -7,6 +7,7 @@ const loadPendingRemainingChanges=()=>({});
 const loadPendingVisitDeletes=()=>({});
 const loadPendingLabels=()=>({});
 const supabaseData=x=>x;
+const hdBLease=()=>{throw Error("diagnostic: no write");};
 // No date is ever sent: this value only annotates a blocked legacy RPC proposal.
 const dateToInput=()=>new Date().toISOString().slice(0,10);
 const block=(table,operation,payload)=>{blockedWrites.push({table,operation,payload:payload??null});throw Error('想定外の書込み要求を送信前に停止しました。');};
@@ -132,9 +133,7 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
     const localBottle = localByLegacyId.get(legacyId);
     const cloudBottle = cloudByLegacyId.get(legacyId);
     if (!localBottle || !cloudBottle) {
-      const currentChanges = loadPendingRemainingChanges();
-      if (!localBottle) delete currentChanges[changeId];
-      savePendingRemainingChanges(currentChanges);
+      // Keep unresolved entries for reconciliation.
       continue;
     }
     const cloudRemaining = Number(cloudBottle.current_remaining);
@@ -169,6 +168,7 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
       cloudBottle.current_remaining = Number(change.newRemaining);
       cloudBottle.status = Number(change.newRemaining) > 0 ? "active" : "finished";
     }
+    hdBLease();
     const currentChanges = loadPendingRemainingChanges();
     if (currentChanges[changeId]?.changedAt === change.changedAt) {
       delete currentChanges[changeId];
@@ -202,32 +202,14 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
     );
   }
 
-  const localIds = new Set(localByLegacyId.keys());
-  const deletedCloudIds = cloudBottles
-    .filter((bottle) => bottle.legacy_id && !localIds.has(String(bottle.legacy_id)))
-    .map((bottle) => bottle.id);
-  if (deletedCloudIds.length > 0) {
-    await supabaseData(supabaseClient.from("bottles").delete().in("id", deletedCloudIds));
-  }
+  // HD-B: absence-inferred bottle deletes are disabled; cloud rows that
+  // are missing locally are kept until a safe explicit-delete path exists.
 }
 
 async function syncCloudVisits(snapshot, storeIds, userId) {
-  const pendingDeletes = loadPendingVisitDeletes();
-  for (const [key, change] of Object.entries(pendingDeletes)) {
-    const storeId = storeIds.get(change.store);
-    if (storeId) {
-      await supabaseData(
-        supabaseClient.from("store_visits").delete()
-          .eq("store_id", storeId)
-          .eq("visited_on", change.visitedAt),
-      );
-    }
-    const currentDeletes = loadPendingVisitDeletes();
-    if (currentDeletes[key]?.changedAt === change.changedAt) {
-      delete currentDeletes[key];
-      localStorage.setItem(pendingCloudStorageKey(PENDING_VISIT_DELETES_KEY), JSON.stringify(currentDeletes));
-    }
-  }
+  // HD-B: visit-delete propagation is fully stopped until a safe
+  // explicit-delete path is established. Queues are kept, not sent
+  // and not discarded.
 
   const cloudVisits = await supabaseData(
     supabaseClient.from("store_visits").select("store_id,visited_on"),
@@ -279,6 +261,7 @@ async function syncPendingCloudLabels(userId) {
         supabaseClient.from("brand_labels").insert({ user_id: userId, brand, image_path: imagePath }),
       );
     }
+    hdBLease();
     const currentLabels = loadPendingLabels();
     if (currentLabels[brand]?.changedAt === change.changedAt) {
       delete currentLabels[brand];
