@@ -196,6 +196,11 @@ let calendarMonth = null;
 let nearbyStoreDistances = null;
 let previousSortValue = els.sort.value;
 let supabaseClient = null;
+const HDB_LOCK = "shochu-keep-ledger-cloud-sync";
+const HDB_ATTEMPT = CLOUD_MIGRATION_KEY + ":first-incomplete";
+let hdBLease = null;
+let hdBEpoch = 0;
+
 let authSession = null;
 let cloudSyncTimer = null;
 let cloudSyncPromise = null;
@@ -272,6 +277,7 @@ function renderCloudUpdateBanner() {
 
 function renderAuthState(session = null) {
   const previousUserId = authSession?.user?.id || "";
+  if (previousUserId !== (session?.user?.id || "")) hdBEpoch++;
   authSession = session;
   if (previousUserId !== (session?.user?.id || "")) {
     els.passwordForm.reset();
@@ -312,6 +318,7 @@ async function initializeSupabaseAuth() {
 
   try {
     supabaseClient = window.supabase.createClient(config.url, config.publishableKey, {
+      global: { fetch: hdBFetch },
       auth: {
         persistSession: true,
         detectSessionInUrl: true,
@@ -611,11 +618,12 @@ function renderCloudMigrationState() {
         hour: "2-digit",
         minute: "2-digit",
       }).format(new Date(previous.completedAt));
-      setCloudMigrationStatus(`前回の移行：${migratedAt}。再実行しても登録済みデータは重複しません。`);
+      setCloudMigrationStatus(`前回の移行：${migratedAt}。移行済みのため初回登録は行いません。`);
       return;
     }
   } catch {
-    localStorage.removeItem(cloudMigrationStorageKey());
+    setCloudMigrationStatus("移行記録を確認できません。記録を保全します。", true);
+    return;
   }
 
   setCloudMigrationStatus(migrationItemCount(snapshot) > 0
@@ -901,7 +909,7 @@ function hasPendingCloudChanges() {
     || Object.keys(loadPendingLabels()).length > 0;
 }
 
-async function restoreFromSupabase(options = {}) {
+async function restoreFromSupabase(options = {}, inherited = null) {
   const {
     snapshot: providedSnapshot = null,
     requireConfirmation = true,
@@ -918,6 +926,12 @@ async function restoreFromSupabase(options = {}) {
     return;
   }
 
+  const id = authSession.user.id, epoch = hdBEpoch;
+  const guard = () => {
+    hdBRequire(id && authSession?.user?.id === id && hdBEpoch === epoch);
+    if (localStorage.getItem(HDB_ATTEMPT) !== null)
+      throw new Error("初回移行が未完了のため復元を停止しました。端末のデータを保持します。");
+  };
   const previousCloudSyncPaused = cloudSyncPaused;
   let shouldSyncAfterRestore = false;
   cloudSyncPaused = true;
@@ -928,6 +942,7 @@ async function restoreFromSupabase(options = {}) {
   if (els.cloudUpdateButton) els.cloudUpdateButton.disabled = true;
   setCloudRestoreStatus(automatic ? "クラウドの変更を自動反映しています…" : "クラウドの保存内容を確認しています…");
   try {
+    guard();
     if (!skipOutgoingSync && isCloudSyncEnabled()) {
       await runCloudSync();
       if (cloudSyncState === "pending") {
@@ -935,81 +950,104 @@ async function restoreFromSupabase(options = {}) {
       }
     }
 
-    const restored = providedSnapshot || await fetchCloudRestoreSnapshot();
-    const itemCount = restored.storeCount + restored.bottles.length + restored.storeVisits.length + restored.labelRows.length;
-    if (itemCount === 0) {
-      setCloudRestoreStatus("このアカウントには読み込めるクラウドデータがありません。", true);
-      return;
-    }
-    const confirmed = !requireConfirmation || window.confirm(
-      `クラウドのデータをこの端末へ読み込みますか？\n\n`
-      + `店舗 ${restored.storeCount}件・ボトル ${restored.bottles.length}件・来店日 ${restored.storeVisits.length}件・残量履歴 ${restored.remainingHistory.length}件・ラベル ${restored.labelRows.length}件\n\n`
-      + `現在の端末内データは、このクラウド内容に置き換わります。`,
-    );
-    if (!confirmed) {
-      setCloudRestoreStatus("読み込みをキャンセルしました。");
-      return;
-    }
+    guard();
+    const apply = async (lease) => {
+      const check = () => {
+        guard();
+        hdBRequire(typeof lease === "function" && hdBLease === lease);
+        lease();
+      };
+      check();
+      const restored = providedSnapshot || await fetchCloudRestoreSnapshot();
+      check();
+      const itemCount = restored.storeCount + restored.bottles.length + restored.storeVisits.length + restored.labelRows.length;
+      if (itemCount === 0) {
+        setCloudRestoreStatus("このアカウントには読み込めるクラウドデータがありません。", true);
+        return;
+      }
+      const confirmed = !requireConfirmation || window.confirm(
+        `クラウドのデータをこの端末へ読み込みますか？\n\n`
+        + `店舗 ${restored.storeCount}件・ボトル ${restored.bottles.length}件・来店日 ${restored.storeVisits.length}件・残量履歴 ${restored.remainingHistory.length}件・ラベル ${restored.labelRows.length}件\n\n`
+        + `現在の端末内データは、このクラウド内容に置き換わります。`,
+      );
+      if (!confirmed) {
+        setCloudRestoreStatus("読み込みをキャンセルしました。");
+        return;
+      }
 
-    const restoredLabels = await downloadCloudLabelImages(restored.labelRows);
-    const previousState = { bottles, labelImages, storeLocations, storeSettings, storeVisits, remainingHistory };
-    const storageKeys = [STORAGE_KEY, LABELS_KEY, STORE_LOCATIONS_KEY, STORE_SETTINGS_KEY, STORE_VISITS_KEY, REMAINING_HISTORY_KEY, KEEP_VISITS_MIGRATION_KEY];
-    const previousStorage = new Map(storageKeys.map((key) => [key, localStorage.getItem(key)]));
-    try {
-      bottles = normalizeBottles(restored.bottles);
-      labelImages = restoredLabels;
-      storeLocations = restored.storeLocations;
-      storeSettings = restored.storeSettings;
-      storeVisits = restored.storeVisits;
-      remainingHistory = normalizeRemainingHistory(restored.remainingHistory).map((entry) => ({ ...entry, synced: true }));
-      renumberKeeps();
-      localStorage.removeItem(KEEP_VISITS_MIGRATION_KEY);
-      migrateKeepDatesToStoreVisits();
-      new Set(bottles.map((bottle) => bottle.store)).forEach(syncStoreLastVisited);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(bottles));
-      localStorage.setItem(LABELS_KEY, JSON.stringify(labelImages));
-      localStorage.setItem(STORE_LOCATIONS_KEY, JSON.stringify(storeLocations));
-      localStorage.setItem(STORE_SETTINGS_KEY, JSON.stringify(storeSettings));
-      localStorage.setItem(STORE_VISITS_KEY, JSON.stringify(storeVisits));
-      localStorage.setItem(REMAINING_HISTORY_KEY, JSON.stringify(remainingHistory));
-    } catch (error) {
-      ({ bottles, labelImages, storeLocations, storeSettings, storeVisits, remainingHistory } = previousState);
-      previousStorage.forEach((value, key) => {
-        if (value === null) localStorage.removeItem(key);
-        else localStorage.setItem(key, value);
-      });
-      throw error;
-    }
+      const restoredLabels = await downloadCloudLabelImages(restored.labelRows);
+      check();
+      const previousState = { bottles, labelImages, storeLocations, storeSettings, storeVisits, remainingHistory };
+      const storageKeys = [STORAGE_KEY, LABELS_KEY, STORE_LOCATIONS_KEY, STORE_SETTINGS_KEY, STORE_VISITS_KEY, REMAINING_HISTORY_KEY, KEEP_VISITS_MIGRATION_KEY,
+        ...[PENDING_REMAINING_KEY, PENDING_VISIT_DELETES_KEY, PENDING_LABELS_KEY].map(pendingCloudStorageKey),
+        CLOUD_OWNER_KEY, cloudMigrationStorageKey()];
+      const previousStorage = new Map(storageKeys.map((key) => [key, localStorage.getItem(key)]));
+      try {
+        check();
+        bottles = normalizeBottles(restored.bottles);
+        labelImages = restoredLabels;
+        storeLocations = restored.storeLocations;
+        storeSettings = restored.storeSettings;
+        storeVisits = restored.storeVisits;
+        remainingHistory = normalizeRemainingHistory(restored.remainingHistory).map((entry) => ({ ...entry, synced: true }));
+        renumberKeeps();
+        localStorage.removeItem(KEEP_VISITS_MIGRATION_KEY);
+        migrateKeepDatesToStoreVisits();
+        new Set(bottles.map((bottle) => bottle.store)).forEach(syncStoreLastVisited);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(bottles));
+        localStorage.setItem(LABELS_KEY, JSON.stringify(labelImages));
+        localStorage.setItem(STORE_LOCATIONS_KEY, JSON.stringify(storeLocations));
+        localStorage.setItem(STORE_SETTINGS_KEY, JSON.stringify(storeSettings));
+        localStorage.setItem(STORE_VISITS_KEY, JSON.stringify(storeVisits));
+        localStorage.setItem(REMAINING_HISTORY_KEY, JSON.stringify(remainingHistory));
+        check();
+        clearPendingCloudChanges();
+        const completedAt = new Date().toISOString();
+        check();
+        localStorage.setItem(CLOUD_OWNER_KEY, authSession.user.id);
+        check();
+        localStorage.setItem(cloudMigrationStorageKey(), JSON.stringify({
+          completedAt,
+          restoredFromCloud: true,
+          stores: restored.storeCount,
+          bottles: bottles.length,
+          visits: storeVisits.length,
+          labels: Object.keys(labelImages).length,
+          cloudRevision: restored.revision,
+          cloudComparable: restored.comparable,
+          cloudCheckedAt: completedAt,
+        }));
+      } catch (error) {
+        ({ bottles, labelImages, storeLocations, storeSettings, storeVisits, remainingHistory } = previousState);
+        previousStorage.forEach((value, key) => {
+          if (value === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, value);
+        });
+        throw error;
+      }
 
-    clearPendingCloudChanges();
-    const completedAt = new Date().toISOString();
-    localStorage.setItem(CLOUD_OWNER_KEY, authSession.user.id);
-    localStorage.setItem(cloudMigrationStorageKey(), JSON.stringify({
-      completedAt,
-      restoredFromCloud: true,
-      stores: restored.storeCount,
-      bottles: bottles.length,
-      visits: storeVisits.length,
-      labels: Object.keys(labelImages).length,
-      cloudRevision: restored.revision,
-      cloudComparable: restored.comparable,
-      cloudCheckedAt: completedAt,
-    }));
-    observedCloudRevision = restored.revision;
-    observedCloudComparable = restored.comparable;
-    setCloudUpdateAvailability(false);
-    selectedId = null;
-    editingHistoryId = null;
-    editingVisitId = null;
-    calendarMonth = null;
-    nearbyStoreDistances = null;
-    render();
-    renderCloudMigrationState();
-    renderCloudSyncState();
-    const appliedMessages = changeMessages.length > 0 ? changeMessages : describeCloudChanges(restored);
-    if (automatic || changeMessages.length > 0) showAppliedCloudChanges(appliedMessages);
-    setCloudRestoreStatus(`${automatic ? "自動反映" : "読み込み"}が完了しました。ボトル ${bottles.length}件・来店日 ${storeVisits.length}件・残量履歴 ${remainingHistory.length}件です。`);
-    shouldSyncAfterRestore = true;
+      observedCloudRevision = restored.revision;
+      observedCloudComparable = restored.comparable;
+      setCloudUpdateAvailability(false);
+      selectedId = null;
+      editingHistoryId = null;
+      editingVisitId = null;
+      calendarMonth = null;
+      nearbyStoreDistances = null;
+      render();
+      renderCloudMigrationState();
+      renderCloudSyncState();
+      const appliedMessages = changeMessages.length > 0 ? changeMessages : describeCloudChanges(restored);
+      if (automatic || changeMessages.length > 0) showAppliedCloudChanges(appliedMessages);
+      setCloudRestoreStatus(`${automatic ? "自動反映" : "読み込み"}が完了しました。ボトル ${bottles.length}件・来店日 ${storeVisits.length}件・残量履歴 ${remainingHistory.length}件です。`);
+      shouldSyncAfterRestore = true;
+    };
+    if (inherited !== null) {
+      hdBRequire(automatic && skipOutgoingSync);
+      await apply(inherited);
+    } else {
+      await hdBLocked(id, epoch, guard, apply, true);
+    }
   } catch (error) {
     setCloudRestoreStatus(error.message || "クラウドからデータを読み込めませんでした。", true);
   } finally {
@@ -1040,10 +1078,31 @@ function pendingCloudStorageKey(baseKey) {
 function isCloudSyncEnabled() {
   if (!authSession?.user) return false;
   try {
-    return Boolean(JSON.parse(localStorage.getItem(cloudMigrationStorageKey()))?.completedAt);
+    const stamp = JSON.parse(localStorage.getItem(cloudMigrationStorageKey()))?.completedAt;
+    return typeof stamp === "string" && Number.isFinite(Date.parse(stamp));
   } catch {
     return false;
   }
+}
+
+function hdBSendGate() {
+  if (localStorage.getItem(HDB_ATTEMPT) !== null) return {ok:false,reason:"migration_unconfirmed"};
+  return window.HdB2Core.sendGate({
+    authUserId: authSession?.user?.id || "",
+    storedOwnerId: localStorage.getItem(CLOUD_OWNER_KEY) || "",
+    migrationCompleted: isCloudSyncEnabled(),
+    locksAvailable: Boolean(navigator.locks?.request),
+  });
+}
+function hdBHoldMessage(reason) {
+  return {
+    not_signed_in: "ログインしていないため、クラウド送信は停止しています。端末内編集・閲覧・バックアップは使えます。",
+    owner_unknown: "所有者を確認できないため、クラウド送信・削除は停止しています。端末内データは保全され、閲覧・編集・バックアップは使えます。",
+    owner_conflict: "所有者が一致しないため、クラウド送信・削除は停止しています。端末内データは保全されています。",
+    migration_unconfirmed: "移行記録を確認できないため、クラウド送信・削除は停止しています。端末内データは保全されています。",
+    exclusion_unavailable: "タブ間排他を確認できないため、クラウド送信・削除は停止しています。端末内データは保全されています。",
+    exclusion_busy: "別のタブで同期中のため、このタブからの送信・削除は停止しています。",
+  }[reason] || "安全確認ができないため、クラウド送信・削除は停止しています。";
 }
 
 function setCloudSyncState(state, message) {
@@ -1080,8 +1139,10 @@ function renderCloudSyncState() {
     setCloudSyncState("disabled", "初回移行またはクラウド読み込みが完了すると、以後の変更を自動でクラウドへ保存します。");
     return;
   }
-  localStorage.setItem(CLOUD_OWNER_KEY, authSession.user.id);
-  if (cloudUpdateAvailable) {
+  const gate = hdBSendGate();
+  if (!gate.ok) {
+    setCloudSyncState("pending", hdBHoldMessage(gate.reason));
+  } else if (cloudUpdateAvailable) {
     setCloudSyncState("update", "別の端末で新しい変更が見つかりました。確認してからこの端末へ読み込めます。");
   } else if (cloudSyncState === "checking") {
     setCloudSyncState("checking", "クラウドに新しい変更がないか確認しています…");
@@ -1224,13 +1285,10 @@ function cancelPendingVisitDelete(store, visitedAt) {
 }
 
 function queueRemovedVisitDeletes(previousVisits, nextVisits) {
-  const nextKeys = new Set(nextVisits.map((visit) => visitDeleteKey(visit.store, visit.visitedAt)));
-  previousVisits.forEach((visit) => {
-    if (!nextKeys.has(visitDeleteKey(visit.store, visit.visitedAt))) {
-      queueVisitDelete(visit.store, visit.visitedAt);
-    }
-  });
-  nextVisits.forEach((visit) => cancelPendingVisitDelete(visit.store, visit.visitedAt));
+  // HD-B: absence-inferred deletes are disabled. A restore difference
+  // never creates a delete queue; existing explicit queues are kept.
+  void previousVisits;
+  void nextVisits;
 }
 
 function loadPendingLabels() {
@@ -1379,9 +1437,7 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
     const localBottle = localByLegacyId.get(legacyId);
     const cloudBottle = cloudByLegacyId.get(legacyId);
     if (!localBottle || !cloudBottle) {
-      const currentChanges = loadPendingRemainingChanges();
-      if (!localBottle) delete currentChanges[changeId];
-      savePendingRemainingChanges(currentChanges);
+      // Keep unresolved entries for reconciliation.
       continue;
     }
     const cloudRemaining = Number(cloudBottle.current_remaining);
@@ -1416,6 +1472,7 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
       cloudBottle.current_remaining = Number(change.newRemaining);
       cloudBottle.status = Number(change.newRemaining) > 0 ? "active" : "finished";
     }
+    hdBLease();
     const currentChanges = loadPendingRemainingChanges();
     if (currentChanges[changeId]?.changedAt === change.changedAt) {
       delete currentChanges[changeId];
@@ -1449,32 +1506,14 @@ async function syncCloudBottles(snapshot, storeIds, userId) {
     );
   }
 
-  const localIds = new Set(localByLegacyId.keys());
-  const deletedCloudIds = cloudBottles
-    .filter((bottle) => bottle.legacy_id && !localIds.has(String(bottle.legacy_id)))
-    .map((bottle) => bottle.id);
-  if (deletedCloudIds.length > 0) {
-    await supabaseData(supabaseClient.from("bottles").delete().in("id", deletedCloudIds));
-  }
+  // HD-B: absence-inferred bottle deletes are disabled; cloud rows that
+  // are missing locally are kept until a safe explicit-delete path exists.
 }
 
 async function syncCloudVisits(snapshot, storeIds, userId) {
-  const pendingDeletes = loadPendingVisitDeletes();
-  for (const [key, change] of Object.entries(pendingDeletes)) {
-    const storeId = storeIds.get(change.store);
-    if (storeId) {
-      await supabaseData(
-        supabaseClient.from("store_visits").delete()
-          .eq("store_id", storeId)
-          .eq("visited_on", change.visitedAt),
-      );
-    }
-    const currentDeletes = loadPendingVisitDeletes();
-    if (currentDeletes[key]?.changedAt === change.changedAt) {
-      delete currentDeletes[key];
-      localStorage.setItem(pendingCloudStorageKey(PENDING_VISIT_DELETES_KEY), JSON.stringify(currentDeletes));
-    }
-  }
+  // HD-B: visit-delete propagation is fully stopped until a safe
+  // explicit-delete path is established. Queues are kept, not sent
+  // and not discarded.
 
   const cloudVisits = await supabaseData(
     supabaseClient.from("store_visits").select("store_id,visited_on"),
@@ -1526,6 +1565,7 @@ async function syncPendingCloudLabels(userId) {
         supabaseClient.from("brand_labels").insert({ user_id: userId, brand, image_path: imagePath }),
       );
     }
+    hdBLease();
     const currentLabels = loadPendingLabels();
     if (currentLabels[brand]?.changedAt === change.changedAt) {
       delete currentLabels[brand];
@@ -1543,7 +1583,7 @@ async function syncCloudSnapshot() {
   await syncPendingCloudLabels(userId);
 }
 
-async function runCloudSync() {
+async function runCloudSyncLocked(lease) {
   if (cloudSyncPromise) {
     cloudSyncQueued = true;
     return cloudSyncPromise;
@@ -1559,6 +1599,7 @@ async function runCloudSync() {
     setCloudSyncState("checking", "クラウドに新しい変更がないか確認しています…");
     try {
       const inspection = await inspectCloudUpdates();
+      hdBLease();
       if (!inspection.safeToSync) {
         if (inspection.autoApply) {
           await restoreFromSupabase({
@@ -1567,13 +1608,14 @@ async function runCloudSync() {
             automatic: true,
             skipOutgoingSync: true,
             changeMessages: inspection.messages,
-          });
+          }, lease);
         }
         return;
       }
       setCloudSyncState("syncing", "端末内の変更をクラウドへ保存しています…");
       await syncCloudSnapshot();
       const syncedSnapshot = await fetchCloudRestoreSnapshot();
+      hdBLease();
       replaceRemainingHistoryFromCloud(syncedSnapshot.remainingHistory);
       if (syncedSnapshot.comparable !== createLocalComparable()) {
         const messages = describeCloudChanges(syncedSnapshot);
@@ -1605,160 +1647,192 @@ async function runCloudSync() {
   return cloudSyncPromise;
 }
 
-async function migrateLocalDataToSupabase() {
-  if (!supabaseClient || !authSession?.user) {
-    setCloudMigrationStatus("先にクラウドへログインしてください。", true);
-    return;
+function hdBRequire(ok) {
+  if (!ok) throw new Error("同期条件を確認できません。");
+}
+async function hdBVerify(id, epoch) {
+  const { data, error } = await supabaseClient.auth.getUser();
+  hdBRequire(!error && id && data?.user?.id === id && authSession?.user?.id === id && epoch === hdBEpoch);
+}
+
+async function hdBLocked(id, epoch, first, action, readOnly = false) {
+  hdBRequire(typeof navigator.locks?.request === "function");
+  return navigator.locks.request(HDB_LOCK, { mode: "exclusive", ifAvailable: true }, async lock => {
+    hdBRequire(lock && lock.mode === "exclusive" && lock.name === HDB_LOCK && !hdBLease);
+    await hdBVerify(id, epoch);
+    const check = () => {
+      hdBRequire(hdBLease === check && epoch === hdBEpoch && authSession?.user?.id === id);
+      if (first) first();
+      else hdBRequire(hdBSendGate().ok);
+    };
+    check.readOnly = readOnly;
+    hdBLease = check;
+    try {
+      check();
+      return await action(check);
+    } finally { hdBLease = null; }
+  });
+}
+
+// Supabase resolves its bearer asynchronously. Recheck at the actual dispatch boundary.
+function hdBFetch(input, init = {}) {
+  const url = new URL(input.url || input);
+  const method = (init.method || input.method || "GET").toUpperCase();
+  if (!["GET","HEAD"].includes(method) && !url.pathname.startsWith("/auth/v1/")) {
+    const route = url.pathname;
+    const write = route.startsWith("/rest/v1/") || route.startsWith("/storage/v1/");
+    const read = route === "/rest/v1/rpc/get_navi_store_catalog" ||
+      route === "/storage/v1/object/list/brand-labels";
+    if (write && !read) {
+      hdBRequire(hdBLease && !hdBLease.readOnly && method !== "DELETE");
+      hdBLease();
+      hdBRequire(authSession?.access_token &&
+        new Headers(init.headers || input.headers).get("authorization") === "Bearer " + authSession.access_token);
+      return fetch(input, { ...init, redirect: "error" });
+    }
   }
+  return fetch(input, init);
+}
 
-  const snapshot = getCloudMigrationSnapshot();
-  if (migrationItemCount(snapshot) === 0) {
-    setCloudMigrationStatus("移行する端末データがありません。", true);
-    return;
-  }
-
-  if (!window.confirm("この端末の店舗・ボトル・来店日・ラベル画像をSupabaseへ保存しますか？\n\n端末内の元データは削除されません。")) return;
-
-  const userId = authSession.user.id;
-  els.cloudMigrationButton.disabled = true;
-  els.authSignOut.disabled = true;
-  setCloudMigrationStatus("クラウドへ移行しています。画面を閉じずにお待ちください…");
-
+async function runCloudSync() {
   try {
-    const existingStores = await supabaseData(
-      supabaseClient.from("stores").select("id,name,latitude,longitude,location_updated_at,closed_weekdays"),
-    );
-    const storeIds = new Map(existingStores.map((store) => [store.name, store.id]));
-    const cloudStoreByName = new Map(existingStores.map((store) => [store.name, store]));
-    const missingStores = snapshot.stores.filter((store) => !storeIds.has(store));
-
-    if (missingStores.length > 0) {
-      const createdStores = await supabaseData(
-        supabaseClient.from("stores").insert(missingStores.map((name) => {
-          const location = snapshot.locations[name];
-          return {
-            user_id: userId,
-            name,
-            area: "",
-            notes: "",
-            latitude: location?.latitude ?? null,
-            longitude: location?.longitude ?? null,
-            location_updated_at: location?.updatedAt || null,
-            closed_weekdays: normalizeClosedWeekdays(snapshot.settings[name]?.closedWeekdays),
-          };
-        })).select("id,name,latitude,longitude,location_updated_at,closed_weekdays"),
-      );
-      createdStores.forEach((store) => {
-        storeIds.set(store.name, store.id);
-        cloudStoreByName.set(store.name, store);
-      });
+    const gate = hdBSendGate();
+    if (!gate.ok) {
+      if (authSession?.user && isCloudSyncEnabled()) setCloudSyncState("pending", hdBHoldMessage(gate.reason));
+      return null;
     }
+    return await hdBLocked(authSession.user.id, hdBEpoch, null, runCloudSyncLocked);
+  } catch {
+    setCloudSyncState("pending", "所有者または排他を確認できません。端末の変更は保持しています。");
+    return null;
+  }
+}
 
-    for (const store of snapshot.stores) {
-      const location = snapshot.locations[store];
-      const cloudStore = cloudStoreByName.get(store);
-      if (!cloudStore || missingStores.includes(store)) continue;
-      const closedWeekdays = normalizeClosedWeekdays(snapshot.settings[store]?.closedWeekdays);
-      const payload = {};
-      if (location) {
-        payload.latitude = location.latitude;
-        payload.longitude = location.longitude;
-        payload.location_updated_at = location.updatedAt || new Date().toISOString();
-      }
-      if (JSON.stringify(normalizeClosedWeekdays(cloudStore.closed_weekdays)) !== JSON.stringify(closedWeekdays)) {
-        payload.closed_weekdays = closedWeekdays;
-      }
-      if (Object.keys(payload).length === 0) continue;
-      await supabaseData(
-        supabaseClient.from("stores").update(payload).eq("id", storeIds.get(store)),
-      );
-    }
-
-    const existingBottles = await supabaseData(
-      supabaseClient.from("bottles").select("id,legacy_id"),
-    );
-    const migratedBottleIds = new Set(existingBottles.map((bottle) => bottle.legacy_id).filter(Boolean));
-    const missingBottles = snapshot.bottles.filter((bottle) => !migratedBottleIds.has(String(bottle.id)));
-    if (missingBottles.length > 0) {
-      await supabaseData(
-        supabaseClient.from("bottles").insert(missingBottles.map((bottle) => ({
-          user_id: userId,
-          store_id: storeIds.get(bottle.store),
-          brand: bottle.name,
-          volume_ml: Number(bottle.volume) || 900,
-          current_remaining: Math.min(100, Math.max(0, Number(bottle.remaining))),
-          kept_at: bottle.startedAt,
-          last_updated_at: new Date().toISOString(),
-          status: Number(bottle.remaining) > 0 ? "active" : "finished",
-          notes: bottle.notes || "",
-          legacy_id: String(bottle.id),
-        }))),
-      );
-    }
-
-    const existingVisits = await supabaseData(
-      supabaseClient.from("store_visits").select("store_id,visited_on"),
-    );
-    const visitKeys = new Set(existingVisits.map((visit) => `${visit.store_id}\u0000${visit.visited_on}`));
-    const missingVisits = snapshot.visits.filter((visit) => {
-      const key = `${storeIds.get(visit.store)}\u0000${visit.visitedAt}`;
-      if (visitKeys.has(key)) return false;
-      visitKeys.add(key);
-      return true;
-    });
-    if (missingVisits.length > 0) {
-      await supabaseData(
-        supabaseClient.from("store_visits").insert(missingVisits.map((visit) => ({
-          user_id: userId,
-          store_id: storeIds.get(visit.store),
-          visited_on: visit.visitedAt,
-        }))),
-      );
-    }
-
-    const existingLabels = await supabaseData(
-      supabaseClient.from("brand_labels").select("brand,image_path"),
-    );
-    const registeredBrands = new Set(existingLabels.map((label) => label.brand));
-    let migratedLabelCount = 0;
-    for (const [brand, dataUrl] of Object.entries(snapshot.labels)) {
-      if (registeredBrands.has(brand)) continue;
-      setCloudMigrationStatus(`ラベル画像を移行しています（${migratedLabelCount + 1}/${Object.keys(snapshot.labels).length}）…`);
-      const image = dataUrlToImageFile(dataUrl);
-      const imagePath = `${userId}/${crypto.randomUUID()}.${image.extension}`;
-      const { error: uploadError } = await supabaseClient.storage
-        .from("brand-labels")
-        .upload(imagePath, image.blob, { contentType: image.mimeType, upsert: false });
-      if (uploadError) throw uploadError;
-      await supabaseData(
-        supabaseClient.from("brand_labels").insert({
-          user_id: userId,
-          brand,
-          image_path: imagePath,
-        }),
-      );
-      migratedLabelCount += 1;
-    }
-
-    const completedAt = new Date().toISOString();
-    localStorage.setItem(cloudMigrationStorageKey(), JSON.stringify({
-      completedAt,
-      stores: snapshot.stores.length,
-      bottles: snapshot.bottles.length,
-      visits: snapshot.visits.length,
-      labels: Object.keys(snapshot.labels).length,
+function hdBMatch(expected, actual) {
+  hdBRequire(Array.isArray(actual) && expected.length === actual.length);
+  const rest = actual.slice();
+  for (const row of expected) {
+    const i = rest.findIndex(r => Object.keys(row).every(k => {
+      if (!Object.hasOwn(r, k)) return false;
+      if (k.endsWith("_at") && row[k] !== null && typeof r[k] === "string" && typeof row[k] === "string")
+        return r[k] === row[k] || Date.parse(r[k]) === Date.parse(row[k]);
+      return JSON.stringify(r[k]) === JSON.stringify(row[k]);
     }));
-    localStorage.setItem(CLOUD_OWNER_KEY, userId);
+    hdBRequire(i >= 0);
+    rest.splice(i, 1);
+  }
+}
+
+async function migrateLocalDataToSupabase() {
+  const id = authSession?.user?.id, epoch = hdBEpoch;
+  if (!id || !supabaseClient) return setCloudMigrationStatus("本人ログインが必要です。", true);
+  const key = cloudMigrationStorageKey();
+  const marker = crypto.randomUUID();
+  let started = false;
+  try {
+    const owner = localStorage.getItem(CLOUD_OWNER_KEY);
+    const frozen = JSON.stringify(getCloudMigrationSnapshot());
+    const snap = JSON.parse(frozen);
+    const first = () => {
+      hdBRequire((owner === null || owner === id) && localStorage.getItem(CLOUD_OWNER_KEY) === owner);
+      hdBRequire(localStorage.getItem(key) === null && localStorage.getItem(HDB_ATTEMPT) === (started ? marker : null));
+      hdBRequire(JSON.stringify(getCloudMigrationSnapshot()) === frozen);
+      for (let i=0; i<localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k === HDB_ATTEMPT) continue;
+        hdBRequire(k !== CLOUD_MIGRATION_KEY && !k.startsWith(CLOUD_MIGRATION_KEY + ":"));
+      }
+    };
+    first();
+    if (!migrationItemCount(snap) || !window.confirm("この端末の店舗・ボトル・来店日・ラベルはすべて、現在ログイン中の自分のデータです。空のクラウドへ初回登録しますか？")) return;
+    els.cloudMigrationButton.disabled = true;
+    els.authSignOut.disabled = true;
+    await hdBVerify(id, epoch);
+    await hdBLocked(id, epoch, first, async check => {
+      const bucket = supabaseClient.storage.from("brand-labels");
+      const read = async (table, fields) => {
+        check();
+        const {data,error,count} = await supabaseClient.from(table).select(fields,{count:"exact"});
+        hdBRequire(!error && Array.isArray(data) && data.length === count);
+        return data;
+      };
+      const insert = async (table, rows) => {
+        if (!rows.length) return;
+        check();
+        const {error} = await supabaseClient.from(table).insert(rows);
+        hdBRequire(!error);
+      };
+      const list = async () => {
+        check();
+        const {data,error} = await bucket.list(id,{limit:1000});
+        hdBRequire(!error && Array.isArray(data) && data.length < 1000);
+        return data;
+      };
+      for (const t of ["stores","bottles","store_visits","brand_labels","remaining_updates"])
+        hdBRequire((await read(t,"id")).length === 0);
+      hdBRequire((await list()).length === 0);
+      const stores = snap.stores.map(name => ({
+        user_id:id, name, area:"", notes:"",
+        latitude:snap.locations[name]?.latitude ?? null, longitude:snap.locations[name]?.longitude ?? null,
+        location_updated_at:snap.locations[name]?.updatedAt || null,
+        closed_weekdays:normalizeClosedWeekdays(snap.settings[name]?.closedWeekdays)
+      }));
+      const files = Object.entries(snap.labels).map(([brand,url]) => {
+        const image=dataUrlToImageFile(url);
+        return {image,row:{user_id:id,brand,image_path:id+"/"+crypto.randomUUID()+"."+image.extension}};
+      });
+      hdBRequire(files.length < 1000);
+      await hdBVerify(id, epoch);
+      check();
+      localStorage.setItem(HDB_ATTEMPT,marker);
+      started = true;
+      await insert("stores",stores);
+      const storeFields="id,user_id,name,area,notes,latitude,longitude,location_updated_at,closed_weekdays";
+      const saved = await read("stores",storeFields);
+      hdBMatch(stores,saved);
+      const ids = new Map(saved.map(s=>[s.name,s.id]));
+      hdBRequire(ids.size === saved.length && saved.every(s=>s.id));
+      const storeId = name => { hdBRequire(ids.has(name)); return ids.get(name); };
+      const rows = snap.bottles.map(b=>({user_id:id,...cloudBottlePayload(b,storeId(b.store)),last_updated_at:new Date().toISOString()}));
+      const visits = snap.visits.map(v=>({user_id:id,store_id:storeId(v.store),visited_on:v.visitedAt}));
+      await insert("bottles",rows);
+      await insert("store_visits",visits);
+      for (const {row,image} of files) {
+        check();
+        const {error}=await bucket.upload(row.image_path,image.blob,{contentType:image.mimeType,upsert:false});
+        hdBRequire(!error);
+        await insert("brand_labels",[row]);
+      }
+      hdBMatch(saved,await read("stores",storeFields));
+      hdBMatch(rows,await read("bottles","user_id,store_id,brand,volume_ml,current_remaining,kept_at,status,notes,legacy_id,last_updated_at"));
+      hdBMatch(visits,await read("store_visits","user_id,store_id,visited_on"));
+      hdBMatch(files.map(f=>f.row),await read("brand_labels","user_id,brand,image_path"));
+      hdBMatch(files.map(f=>({name:f.row.image_path.split("/")[1]})),await list());
+      for (const {row,image} of files) {
+        check();
+        const {data,error}=await bucket.download(row.image_path);
+        hdBRequire(!error && data?.size===image.blob.size);
+        const bytes=new Uint8Array(await data.arrayBuffer());
+        hdBRequire(new Uint8Array(await image.blob.arrayBuffer()).every((v,i)=>v===bytes[i]));
+      }
+      await hdBVerify(id,epoch);
+      check();
+      localStorage.setItem(CLOUD_OWNER_KEY,id);
+      localStorage.setItem(key,JSON.stringify({completedAt:new Date().toISOString(),stores:stores.length,bottles:rows.length,visits:visits.length,labels:files.length}));
+      localStorage.removeItem(HDB_ATTEMPT);
+    });
+    setCloudMigrationStatus("初回登録と読み戻しを確認しました。");
     renderCloudSyncState();
     scheduleCloudSync(0);
-    setCloudMigrationStatus(`移行が完了しました。店舗 ${snapshot.stores.length}件、ボトル ${snapshot.bottles.length}件、来店日 ${snapshot.visits.length}件をクラウドで確認できます。端末内データも残っています。`);
-  } catch (error) {
-    setCloudMigrationStatus(`移行を完了できませんでした：${error.message || "通信状態をご確認ください。"}\n途中まで保存されたデータは、再実行時に重複しないよう確認します。`, true);
+  } catch {
+    setCloudMigrationStatus("初回移行を停止しました。端末のデータを保持しています。クラウドの登録状態を確認してください。",true);
   } finally {
     els.authSignOut.disabled = false;
     els.cloudMigrationButton.disabled = false;
   }
 }
+
+
 
 function loadBottles() {
   try {
@@ -2005,6 +2079,13 @@ function createBackupData() {
       storeSettings,
       storeVisits,
       remainingHistory,
+      pendingUnsent: {
+        remaining: loadPendingRemainingChanges(),
+        visitDeletes: loadPendingVisitDeletes(),
+        labels: loadPendingLabels(),
+        firstIncomplete: localStorage.getItem(HDB_ATTEMPT) !== null,
+        unassigned: [PENDING_REMAINING_KEY,PENDING_VISIT_DELETES_KEY,PENDING_LABELS_KEY].map(k => readStoredObject(k + ":unassigned")),
+      },
     },
   };
 }
@@ -4417,7 +4498,11 @@ document.getElementById('store-navigation-form').addEventListener('submit',async
  form.querySelector('button').disabled=true;
  try{
   const genres=[...form.querySelectorAll('[name=genre]:checked')].map(e=>e.value),usage=form.elements.usage.value||null;
-  const {error}=await supabaseClient.rpc('set_store_navigation_settings',{p_store_id:target.id,p_genres:genres,p_usage_mode:usage,p_expected_genres:target.genres,p_expected_usage_mode:target.usage_mode});if(error)throw error;
+  if (!hdBSendGate().ok) throw Error("hold");
+  await hdBLocked(target.owner, hdBEpoch, null, async check => {
+    hdBRequire(navigationStore === target); check();
+    const {error}=await supabaseClient.rpc('set_store_navigation_settings',{p_store_id:target.id,p_genres:genres,p_usage_mode:usage,p_expected_genres:target.genres,p_expected_usage_mode:target.usage_mode});if(error)throw error;
+  });
   if(authSession?.user?.id!==target.owner||navigationStore!==target)return;
   navigationStore={...target,genres,usage_mode:usage};message.textContent='店舗情報を共通DBへ保存しました。ナビで履歴を再取得すると反映されます。';
  }catch{message.textContent='保存を確認できません。店舗画面を開き直して確認してください。';}
